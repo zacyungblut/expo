@@ -833,6 +833,11 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   private instanceMetroOptions: Partial<ExpoMetroOptions> = {};
   private serverOutputExtension: '.js' | '.cjs' = '.js';
 
+  // During a static export, loader bundles are evaluated once per file and cached:
+  // an export runs a route's loader once per page, and each evaluation holds its own
+  // copy of the bundle (and everything it imports) in memory for the rest of the run.
+  private exportLoaderModules?: Map<string, Promise<any>>;
+
   private ssrLoadModule: SSRLoadModuleFunc = async (
     filePath,
     specificOptions = {},
@@ -1961,10 +1966,26 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       modulePath = path.isAbsolute(modulePath) ? modulePath : path.join(appDir, modulePath);
       modulePath = modulePath.replace(/\.(js|ts)x?$/, '');
 
-      const routeModule = await this.ssrLoadModule<any>(modulePath, {
-        environment: 'node',
-        isLoaderBundle: true,
-      });
+      const loadRouteModule = () =>
+        this.ssrLoadModule<any>(modulePath, {
+          environment: 'node',
+          isLoaderBundle: true,
+        });
+
+      let routeModule: any;
+      if (this.instanceMetroOptions.isExporting) {
+        this.exportLoaderModules ??= new Map();
+        let cached = this.exportLoaderModules.get(modulePath);
+        if (!cached) {
+          cached = loadRouteModule();
+          // Don't cache a rejected load: later pages on the route get a fresh attempt.
+          cached.catch(() => this.exportLoaderModules?.delete(modulePath));
+          this.exportLoaderModules.set(modulePath, cached);
+        }
+        routeModule = await cached;
+      } else {
+        routeModule = await loadRouteModule();
+      }
 
       if (routeModule.loader) {
         const maybeResponse = await routeModule.loader(request, route.params);
